@@ -6,6 +6,9 @@ struct WebcamToolsApp: App {
     @StateObject private var feed: CameraFeed
 
     init() {
+        // `--login-item on|off|status` つきなら、その操作だけして終了する
+        LoginItemCommand.runIfRequested()
+
         let model = CameraModel()
         _model = StateObject(wrappedValue: model)
         _feed = StateObject(wrappedValue: CameraFeed(model: model))

@@ -295,6 +295,10 @@ final class CameraModel: ObservableObject {
 
     /// 定期的に呼ばれる。カメラの抜き差しを見て、接続中ならずれを直す。
     private func tick() {
+        // ログイン項目は、システム設定やコマンドラインからも変えられる。表示を合わせる。
+        let loginItem = SMAppService.mainApp.status == .enabled
+        if loginItem != launchAtLogin { launchAtLogin = loginItem }
+
         let found = CameraInfo.discover()
         if found != cameras { cameras = found }
 
