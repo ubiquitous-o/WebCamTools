@@ -1,0 +1,45 @@
+# バージョンタグ（v1.2.3 など）をプッシュすると、アプリをビルドして GitHub のリリースに載せる。
+#
+#   git tag v1.2.3
+#   git push origin v1.2.3
+#
+# ハイフンつきのタグ（v1.2.3-beta.1 など）は、プレリリースとして公開する。
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write # リリースの作成に必要
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          swift --version
+
+      - name: Test
+        run: swift test
+
+      - name: Build
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}" BUILD_NUMBER="$GITHUB_RUN_NUMBER" UNIVERSAL=1 scripts/build-app.sh
+
+      - name: Package
+        run: scripts/package.sh "${GITHUB_REF_NAME#v}"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FLAGS=""
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then FLAGS="--prerelease"; fi
+          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS.txt \
+            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag $FLAGS

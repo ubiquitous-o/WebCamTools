@@ -38,11 +38,43 @@ camctl wb lock              今の値で固定する
 
 ## 必要なもの
 
-- macOS 14 以降
-- Xcode（Swift 5.9 以降）
+- macOS 14 以降（Apple Silicon / Intel）
 - UVC対応のUSBウェブカメラ
+- 自分でビルドする場合のみ：Xcode（Swift 5.9 以降）
 
 外部ライブラリには依存しない。カメラとの通信は macOS 標準の IOKit だけを使う。
+
+## インストール
+
+[Releases](https://github.com/ubiquitous-o/WebCamTools/releases) から zip をダウンロードする。
+
+| ファイル | 中身 |
+|---|---|
+| `WebcamTools-<バージョン>.zip` | メニューバーアプリ |
+| `camctl-<バージョン>.zip` | コマンドラインツール |
+| `SHA256SUMS.txt` | 上の2つのチェックサム |
+
+`WebcamTools.app` を「アプリケーション」フォルダに置いてから起動する。「ログイン時に起動」は、置いた場所のアプリを登録するので、先に置き場所を決めておく。
+
+### 初回起動で止められる場合
+
+配布しているアプリは Apple の公証（notarization）を受けていない。ダウンロードしたものを初めて開くと、macOS が「開発元を検証できない」と表示して止める。
+
+1. 一度開こうとして、警告を閉じる
+2. 「システム設定」→「プライバシーとセキュリティ」を開く
+3. 下のほうに出ている WebcamTools の「このまま開く」を押す
+
+ターミナルで隔離の印を外してもよい。
+
+```bash
+xattr -dr com.apple.quarantine /Applications/WebcamTools.app
+```
+
+camctl も同じ。
+
+```bash
+xattr -d com.apple.quarantine camctl
+```
 
 ## ビルドと起動
 
@@ -65,6 +97,36 @@ open build/WebcamTools.app
 ```bash
 swift test
 ```
+
+## リリースの出し方
+
+バージョンのタグ（`v` + 番号）をプッシュすると、GitHub Actions がテスト・ビルドして、リリースを作る。
+
+```bash
+git tag v1.2.3
+```
+
+```bash
+git push origin v1.2.3
+```
+
+- アプリのバージョン表示はタグから決まる（`v1.2.3` → `1.2.3`）。`Resources/Info.plist` を書き換える必要はない
+- Apple Silicon と Intel の両方で動くユニバーサルバイナリになる
+- ハイフンつきのタグ（`v1.2.3-beta.1` など）はプレリリースとして公開される
+- リリースノートは、前のタグからのコミットをもとに自動で作られる
+- テストが失敗したら、リリースは作られない
+
+同じものを手元で作るには：
+
+```bash
+VERSION=1.2.3 UNIVERSAL=1 scripts/build-app.sh
+```
+
+```bash
+scripts/package.sh 1.2.3
+```
+
+`dist/` に zip とチェックサムができる。
 
 ## スマートWBの仕組み
 
@@ -111,6 +173,8 @@ Tests/
   WhiteBalanceTests/  制御ロジックのテスト
 Resources/Info.plist  アプリのバンドル情報
 scripts/build-app.sh  ビルドして .app に組み立てる
+scripts/package.sh    配布用の zip にまとめる
+.github/workflows/release.yml  タグのプッシュでリリースを作る
 ```
 
 CUVC はカメラのUSBインターフェースを open せずに制御要求だけを送る。そのため、macOSのカメラドライバや、映像を使っている他のアプリと共存できる。
