@@ -24,9 +24,11 @@ swift build -c release $ARCH_FLAGS
 BIN="$(swift build -c release $ARCH_FLAGS --show-bin-path)"
 
 APP="$OUT/WebcamTools.app"
-mkdir -p "$APP/Contents/MacOS" "$OUT/bin"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$OUT/bin"
 cp -f "$BIN/WebcamTools" "$APP/Contents/MacOS/WebcamTools"
 cp -f Resources/Info.plist "$APP/Contents/Info.plist"
+# アイコンは scripts/make-icon.swift で作り直せる
+cp -f Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp -f "$BIN/camctl" "$OUT/bin/camctl"
 
 if [[ -n "${VERSION:-}" ]]; then

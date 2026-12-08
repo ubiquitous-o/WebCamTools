@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="128" alt="WebCamTools のアイコン">
+
 # WebCamTools
 
 USBウェブカメラを、メーカー製アプリなしで制御するmacOS用ツール。メニューバー常駐アプリと、コマンドラインツールの2つ。
@@ -172,7 +174,10 @@ Sources/
 Tests/
   WhiteBalanceTests/  制御ロジックのテスト
 Resources/Info.plist  アプリのバンドル情報
+Resources/AppIcon.icns  アプリのアイコン
 scripts/build-app.sh  ビルドして .app に組み立てる
+scripts/make-icon.swift  アイコンを描いて AppIcon.icns と docs/icon.png を作り直す
+docs/icon.png         README用のアイコン画像
 scripts/package.sh    配布用の zip にまとめる
 .github/workflows/release.yml  タグのプッシュでリリースを作る
 ```
