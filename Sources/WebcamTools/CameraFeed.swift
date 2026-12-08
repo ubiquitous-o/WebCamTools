@@ -1,0 +1,492 @@
+import AVFoundation
+import AppKit
+import Combine
+import SwiftUI
+import WhiteBalance
+import os
+
+/// カメラの映像を扱う。役割は2つ。
+///   1. パネルのライブプレビュー
+///   2. 自作オートWB（スマートWB）のための映像解析
+///
+/// カメラを開くのは次のときだけ。常駐中にランプがつきっぱなしにはならない。
+///   - パネルのプレビューが見えている
+///   - スマートWBがONで、他のアプリ（Zoomなど）がカメラを使っている
+///
+/// macOSは複数アプリでのカメラ共有を許すので、他のアプリの使用中でも映像を取れる。
+final class CameraFeed: NSObject, ObservableObject {
+    enum Status: Equatable {
+        case idle
+        case starting
+        case running
+        case denied
+        case notFound
+        case failed(String)
+    }
+
+    @Published private(set) var status: Status = .idle
+    /// スマートWBの今の様子。パネルに出す。
+    @Published private(set) var wbStatus = ""
+    /// スマートWBが色を測った場所。プレビューに重ねて見せる。
+    @Published private(set) var regions: [SampleRegion] = []
+    /// 映像の大きさ。領域をプレビュー上の位置に直すのに使う。
+    @Published private(set) var frameSize = CGSize(width: 16, height: 9)
+    let session = AVCaptureSession()
+    let previewLayer: AVCaptureVideoPreviewLayer
+
+    private static let analysisInterval: CFTimeInterval = 0.5
+    private static let pollInterval: TimeInterval = 2
+    /// 色温度を変えてから、映像に反映されるまで待つ時間。
+    /// 実機の記録では、変更の約0.5秒後のフレームにはまだ半分ほどしか反映されていなかった。
+    private static let settleTime: TimeInterval = 0.7
+    /// 基準を何回続けて見失ったら「基準なし」とするか
+    private static let missLimit = 4
+
+    private let model: CameraModel
+    private let sessionQueue = DispatchQueue(label: "local.webcamtools.session")
+    private let videoQueue = DispatchQueue(label: "local.webcamtools.video")
+    private let output = AVCaptureVideoDataOutput()
+    private let log = AutoWBLog()
+
+    // メインスレッドで使うもの
+    private var panelVisible = false
+    private var wanted = false
+    private var device: AVCaptureDevice?
+    private var controller = WBController()
+    private var misses = 0
+    private var lastChange = Date.distantPast
+    private var lastInUse = false
+    private var timer: Timer?
+    private var cancellables: Set<AnyCancellable> = []
+
+    // 映像のキューで使うもの
+    private let sampler = SkinSampler()
+    private var lastAnalysis: CFTimeInterval = 0
+    private let analysisEnabled = OSAllocatedUnfairLock(initialState: false)
+
+    init(model: CameraModel) {
+        self.model = model
+        previewLayer = AVCaptureVideoPreviewLayer(session: session)
+        previewLayer.videoGravity = .resizeAspect
+        previewLayer.backgroundColor = NSColor.black.cgColor
+        super.init()
+
+        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        output.alwaysDiscardsLateVideoFrames = true
+        output.setSampleBufferDelegate(self, queue: videoQueue)
+
+        // 他のアプリがカメラを使い始めた/やめたを定期的に見る
+        let t = Timer(timeInterval: Self.pollInterval, repeats: true) { [weak self] _ in self?.evaluate() }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+
+        model.$smartWB.map { _ in () }
+            .merge(with: model.$connected.map { _ in () })
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.evaluate() }
+            .store(in: &cancellables)
+
+        // 扱うカメラが変わったら、映像も開き直す
+        model.$selected.map { $0?.uniqueID }
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.cameraChanged() }
+            .store(in: &cancellables)
+    }
+
+    private func cameraChanged() {
+        stop()
+        device = nil
+        controller.reset()
+        misses = 0
+        setRegions([])
+        evaluate()
+    }
+
+    /// プレビューのビューが、見えた/隠れたを知らせてくる
+    func setVisible(_ visible: Bool) {
+        guard panelVisible != visible else { return }
+        panelVisible = visible
+        evaluate()
+    }
+
+    // MARK: - カメラを開くか閉じるかの判断
+
+    private func evaluate() {
+        let smart = model.smartWB && model.connected
+        analysisEnabled.withLock { $0 = smart }
+        if !smart {
+            controller.reset()
+            misses = 0
+            setWBStatus("")
+            setRegions([])
+        }
+
+        let authorized = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+        // 許可がないときにバックグラウンドから許可ダイアログを出さない。パネルを開いたときだけ聞く。
+        let inUse = smart && authorized && (currentDevice()?.isInUseByAnotherApplication ?? false)
+        if inUse != lastInUse {
+            lastInUse = inUse
+            log.event("他のアプリのカメラ使用: \(inUse ? "あり" : "なし")")
+        }
+        let want = panelVisible || inUse
+
+        if want {
+            start(reason: panelVisible ? "パネル表示" : "他のアプリがカメラを使用中")
+        } else {
+            stop()
+            setRegions([])
+            if smart {
+                setWBStatus(authorized ? "待機中。カメラが使われると動く" : "カメラの許可が必要。プレビューを一度開く")
+            }
+        }
+    }
+
+    private func currentDevice() -> AVCaptureDevice? {
+        if let device, device.isConnected { return device }
+        device = findDevice()
+        return device
+    }
+
+    private func start(reason: String) {
+        guard !wanted else { return }
+        wanted = true
+        log.event("カメラを開く（\(reason)）")
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            run()
+        case .notDetermined:
+            status = .starting
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                DispatchQueue.main.async {
+                    guard let self, self.wanted else { return }
+                    if granted { self.run() } else { self.status = .denied }
+                }
+            }
+        default:
+            status = .denied
+        }
+    }
+
+    private func stop() {
+        guard wanted else { return }
+        wanted = false
+        status = .idle
+        log.event("カメラを閉じる")
+        let session = session
+        sessionQueue.async {
+            session.stopRunning()
+            session.beginConfiguration()
+            session.inputs.forEach { session.removeInput($0) }
+            session.commitConfiguration()
+        }
+    }
+
+    private func run() {
+        guard let device = currentDevice() else {
+            status = .notFound
+            return
+        }
+        status = .starting
+        let session = session
+        let output = output
+        sessionQueue.async { [weak self] in
+            var failure: String?
+            do {
+                let input = try AVCaptureDeviceInput(device: device)
+                session.beginConfiguration()
+                session.inputs.forEach { session.removeInput($0) }
+                if session.canAddInput(input) {
+                    session.addInput(input)
+                    // 小さなプレビューと色の測定には 720p で十分
+                    if session.canSetSessionPreset(.hd1280x720) { session.sessionPreset = .hd1280x720 }
+                    if !session.outputs.contains(output), session.canAddOutput(output) {
+                        session.addOutput(output)
+                    }
+                } else {
+                    failure = "カメラを開けない"
+                }
+                session.commitConfiguration()
+                if failure == nil { session.startRunning() }
+            } catch {
+                failure = error.localizedDescription
+            }
+            DispatchQueue.main.async {
+                guard let self, self.wanted else { return }
+                self.status = failure.map { .failed($0) } ?? .running
+                if let failure { self.log.event("カメラを開けなかった: \(failure)") }
+                // プレビューは左右反転しない。測定に使う映像と同じ向きにして、領域の表示位置を合わせる。
+                if let connection = self.previewLayer.connection, connection.isVideoMirroringSupported {
+                    connection.automaticallyAdjustsVideoMirroring = false
+                    connection.isVideoMirrored = false
+                }
+            }
+        }
+    }
+
+    private func findDevice() -> AVCaptureDevice? {
+        guard let uniqueID = model.selected?.uniqueID else { return nil }
+        return AVCaptureDevice(uniqueID: uniqueID)
+    }
+
+    // MARK: - スマートWB
+
+    /// 肌の測定結果を受けて、色温度を動かす。メインスレッド。
+    private func handle(_ analysis: SkinAnalysis) {
+        guard model.smartWB, model.connected,
+              let kelvin = model.values[Ctl.wbTemp], let range = model.ranges[Ctl.wbTemp]
+        else { return }
+        setRegions(analysis.regions)
+        if frameSize != analysis.frameSize { frameSize = analysis.frameSize }
+        let sample = analysis.sample
+        // 変えた直後のフレームは、まだ古い設定の色かもしれない
+        guard Date().timeIntervalSince(lastChange) > Self.settleTime else { return }
+
+        guard let sample else {
+            misses += 1
+            if misses >= Self.missLimit {
+                controller.reset()
+                setWBStatus("基準なし（顔も手も見えない）。\(kelvin)K を保持")
+                log.sample("基準なし K=\(kelvin)")
+            }
+            return
+        }
+        misses = 0
+
+        let out = controller.update(
+            logRB: sample.color.logRB, currentKelvin: kelvin, range: range, bias: model.warmthBias)
+        if let next = out.kelvin {
+            model.setSmartTemperature(next)
+            lastChange = Date()
+        }
+
+        let source = sample.source == .face ? "顔" : "手"
+        var text = "\(source)を基準に調整中 · \(out.kelvin ?? kelvin)K"
+        switch out.limit {
+        case .upper: text += "（上限。まだ青い）"
+        case .lower: text += "（下限。まだ赤い）"
+        case nil: break
+        }
+        setWBStatus(text)
+
+        let c = sample.color
+        log.sample(
+            String(
+                format: "%@ rgb=(%.0f,%.0f,%.0f) logRB=%.3f error=%+.3f K=%d%@%@",
+                source, c.r, c.g, c.b, c.logRB, out.error, kelvin,
+                out.kelvin.map { " -> \($0)" } ?? "",
+                out.limit == .upper ? " 上限" : out.limit == .lower ? " 下限" : ""),
+            force: out.kelvin != nil)
+    }
+
+    private func setWBStatus(_ text: String) {
+        if wbStatus != text { wbStatus = text }
+    }
+
+    private func setRegions(_ next: [SampleRegion]) {
+        if regions != next { regions = next }
+    }
+}
+
+extension CameraFeed: AVCaptureVideoDataOutputSampleBufferDelegate {
+    /// 映像のキューで呼ばれる。毎フレーム来るが、解析するのは 0.5 秒に1回だけ。
+    func captureOutput(
+        _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection
+    ) {
+        guard analysisEnabled.withLock({ $0 }) else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastAnalysis >= Self.analysisInterval else { return }
+        lastAnalysis = now
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let analysis = sampler.analyze(pixelBuffer)
+        DispatchQueue.main.async { [weak self] in self?.handle(analysis) }
+    }
+}
+
+/// スマートWBの動きを記録する。調整の様子をあとで確認するため。
+/// ~/Library/Logs/WebcamTools/autowb.log に書く。映像は記録しない。数値だけ。
+private final class AutoWBLog {
+    private static let maxBytes = 2_000_000
+    private static let sampleInterval: TimeInterval = 2
+
+    private let url: URL
+    private var lastSample = Date.distantPast
+    private let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return f
+    }()
+
+    init() {
+        let dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Logs/WebcamTools", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        url = dir.appendingPathComponent("autowb.log")
+        // 大きくなりすぎたら、起動時に空にする
+        if let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int,
+           size > Self.maxBytes {
+            try? Data().write(to: url)
+        }
+    }
+
+    func event(_ text: String) {
+        append(text)
+    }
+
+    /// 測定の記録。変化があったとき以外は、数秒に1行に間引く。
+    func sample(_ text: String, force: Bool = false) {
+        let now = Date()
+        guard force || now.timeIntervalSince(lastSample) >= Self.sampleInterval else { return }
+        lastSample = now
+        append(text)
+    }
+
+    private func append(_ text: String) {
+        guard let data = "\(formatter.string(from: Date())) \(text)\n".data(using: .utf8) else { return }
+        if let handle = try? FileHandle(forWritingTo: url) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        } else {
+            try? data.write(to: url)
+        }
+    }
+}
+
+// MARK: - プレビューの表示
+
+/// プレビューの枠。状態に応じたメッセージを重ねる。
+struct PreviewPane: View {
+    @EnvironmentObject private var feed: CameraFeed
+    /// スマートWBが色を測っている場所を重ねて見せるか
+    var showRegions = false
+
+    var body: some View {
+        ZStack {
+            PreviewLayerView(layer: feed.previewLayer) { feed.setVisible($0) }
+            if showRegions, feed.status == .running {
+                RegionOverlay(regions: feed.regions, frameSize: feed.frameSize)
+            }
+            if let text = overlayText {
+                Text(text)
+                    .font(.caption)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.white)
+                    .padding(8)
+            }
+        }
+        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+        .background(Color.black)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    private var overlayText: String? {
+        switch feed.status {
+        case .running: return nil
+        case .idle, .starting: return "カメラを開いてる…"
+        case .denied:
+            return "カメラの許可が必要\nシステム設定 → プライバシーとセキュリティ → カメラ で\nWebcamTools をONにする"
+        case .notFound: return "カメラが見つからない"
+        case .failed(let reason): return "プレビュー失敗\n\(reason)"
+        }
+    }
+}
+
+/// AVCaptureVideoPreviewLayer を載せるビュー。
+/// 自分のウインドウが見えているかを監視して、表示/非表示を通知する。
+/// スマートWBが色を測った場所を、プレビューの上に枠で描く。
+/// 緑 = 基準に使っている。赤 = 測ったが使わなかった（肌に見えない色、両手の色の食い違いなど）。
+/// 解析は0.5秒に1回なので、枠は映像より少し遅れて動く。
+private struct RegionOverlay: View {
+    let regions: [SampleRegion]
+    let frameSize: CGSize
+
+    var body: some View {
+        GeometryReader { geometry in
+            // 映像は枠の中に縦横比を保って収まる。上下か左右に黒帯が出る場合がある。
+            let video = AVMakeRect(
+                aspectRatio: frameSize.width > 0 && frameSize.height > 0 ? frameSize : CGSize(width: 16, height: 9),
+                insideRect: CGRect(origin: .zero, size: geometry.size))
+            ForEach(Array(regions.enumerated()), id: \.offset) { _, region in
+                let color = region.used ? Color.green : Color.red
+                let rect = CGRect(
+                    x: video.minX + region.rect.minX * video.width,
+                    y: video.minY + region.rect.minY * video.height,
+                    width: region.rect.width * video.width,
+                    height: region.rect.height * video.height)
+                Rectangle()
+                    .stroke(color, lineWidth: 1.5)
+                    .frame(width: rect.width, height: rect.height)
+                    .overlay(alignment: .topLeading) {
+                        Text(region.source == .face ? "顔" : "手")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 3)
+                            .background(color)
+                            .fixedSize()
+                            .offset(y: -13)
+                    }
+                    .position(x: rect.midX, y: rect.midY)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+private struct PreviewLayerView: NSViewRepresentable {
+    let layer: AVCaptureVideoPreviewLayer
+    let onVisibilityChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> PreviewNSView {
+        let view = PreviewNSView()
+        view.layer = layer
+        view.wantsLayer = true
+        view.onVisibilityChange = onVisibilityChange
+        return view
+    }
+
+    func updateNSView(_ nsView: PreviewNSView, context: Context) {
+        nsView.onVisibilityChange = onVisibilityChange
+    }
+
+    static func dismantleNSView(_ nsView: PreviewNSView, coordinator: ()) {
+        nsView.tearDown()
+    }
+}
+
+private final class PreviewNSView: NSView {
+    var onVisibilityChange: ((Bool) -> Void)?
+    private var observer: NSObjectProtocol?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        removeObserver()
+        guard let window else {
+            onVisibilityChange?(false)
+            return
+        }
+        // メニューバーのパネルは閉じても破棄されず隠れるだけ。見えているかどうかで判断する。
+        observer = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            self?.report()
+        }
+        report()
+    }
+
+    func tearDown() {
+        removeObserver()
+        onVisibilityChange?(false)
+        onVisibilityChange = nil
+    }
+
+    private func report() {
+        onVisibilityChange?(window?.occlusionState.contains(.visible) ?? false)
+    }
+
+    private func removeObserver() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+    }
+}
