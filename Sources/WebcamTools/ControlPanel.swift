@@ -13,7 +13,9 @@ struct ControlPanel: View {
             header
             if model.connected && showPreview {
                 // パネルが見えている間だけカメラを開く
-                PreviewPane(showRegions: showRegions && model.wbMode == .smart)
+                PreviewPane(
+                    width: Self.width - Self.padding * 2,
+                    showRegions: showRegions && model.wbMode == .smart)
             }
             Divider()
             if model.connected {
@@ -30,9 +32,15 @@ struct ControlPanel: View {
             Divider()
             footer
         }
-        .padding(14)
-        .frame(width: 320)
+        .padding(Self.padding)
+        .frame(width: Self.width)
+        // 高さは中身で決める。窓のほうを中身に合わせさせる。
+        // これがないと、モードの切り替えで行が増減しても窓の高さが追従しない。
+        .fixedSize(horizontal: false, vertical: true)
     }
+
+    private static let width: CGFloat = 320
+    private static let padding: CGFloat = 14
 
     private var header: some View {
         HStack(spacing: 6) {

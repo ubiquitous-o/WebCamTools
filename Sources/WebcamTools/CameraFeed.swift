@@ -359,6 +359,10 @@ private final class AutoWBLog {
 /// プレビューの枠。状態に応じたメッセージを重ねる。
 struct PreviewPane: View {
     @EnvironmentObject private var feed: CameraFeed
+    /// 表示の幅。高さは 16:9 で決まる。
+    /// 大きさは固定にする。伸び縮みできる作りだと、パネルの中身が増えたときに
+    /// 窓の高さが変わらず、代わりにプレビューが縮む。
+    let width: CGFloat
     /// スマートWBが色を測っている場所を重ねて見せるか
     var showRegions = false
 
@@ -376,7 +380,7 @@ struct PreviewPane: View {
                     .padding(8)
             }
         }
-        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+        .frame(width: width, height: (width * 9 / 16).rounded())
         .background(Color.black)
         .clipShape(RoundedRectangle(cornerRadius: 6))
     }
