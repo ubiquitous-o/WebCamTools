@@ -14,6 +14,10 @@ import os
 ///   - スマートWBがONで、他のアプリ（Zoomなど）がカメラを使っている
 ///
 /// macOSは複数アプリでのカメラ共有を許すので、他のアプリの使用中でも映像を取れる。
+///
+/// 他のアプリの使用は CameraUse（CoreMediaIO）で見る。これは自分の使用も数えるので、
+///   - 始まり: 自分が閉じているときに「どこかで動いている」なら、他のアプリが使っている
+///   - 終わり: 裏で動いている間は、ときどき自分だけ一瞬閉じて、まだ動いているかを確かめる
 final class CameraFeed: NSObject, ObservableObject {
     enum Status: Equatable {
         case idle
@@ -36,6 +40,13 @@ final class CameraFeed: NSObject, ObservableObject {
 
     private static let analysisInterval: CFTimeInterval = 0.5
     private static let pollInterval: TimeInterval = 2
+    /// 裏で動いている間、他のアプリがまだ使っているかを確かめる間隔。
+    /// 他のアプリがやめてから、長くてこの時間だけランプがついたままになる。
+    private static let probeInterval: TimeInterval = 10
+    /// 自分が閉じてから「どこも使っていない」に変わるまで待つ上限。
+    /// 実機の記録では、閉じた直後（0.00秒）にもう変わっていた。余裕を見てこの長さ。
+    /// 他のアプリが使い続けている間は、確かめるたびにこの時間だけ測定が止まる。
+    private static let probeWait: TimeInterval = 0.25
     /// 色温度を変えてから、映像に反映されるまで待つ時間。
     /// 実機の記録では、変更の約0.5秒後のフレームにはまだ半分ほどしか反映されていなかった。
     private static let settleTime: TimeInterval = 0.7
@@ -55,7 +66,11 @@ final class CameraFeed: NSObject, ObservableObject {
     private var controller = WBController()
     private var misses = 0
     private var lastChange = Date.distantPast
-    private var lastInUse = false
+    /// 他のアプリが使っているかを確かめている最中。この間、自分のカメラは閉じている。
+    private var probing = false
+    private var lastProbe = Date.distantPast
+    /// 許可がなくて裏で動けない状態か。記録を1回だけにするために覚える。
+    private var lastBlocked = false
     private var timer: Timer?
     private var cancellables: Set<AnyCancellable> = []
 
@@ -108,6 +123,8 @@ final class CameraFeed: NSObject, ObservableObject {
     func setVisible(_ visible: Bool) {
         guard panelVisible != visible else { return }
         panelVisible = visible
+        // パネルを閉じたら、次の判断ですぐ確かめる
+        if !visible { lastProbe = .distantPast }
         evaluate()
     }
 
@@ -123,23 +140,85 @@ final class CameraFeed: NSObject, ObservableObject {
             setRegions([])
         }
 
-        let authorized = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
-        // 許可がないときにバックグラウンドから許可ダイアログを出さない。パネルを開いたときだけ聞く。
-        let inUse = smart && authorized && (currentDevice()?.isInUseByAnotherApplication ?? false)
-        if inUse != lastInUse {
-            lastInUse = inUse
-            log.event("他のアプリのカメラ使用: \(inUse ? "あり" : "なし")")
+        if panelVisible {
+            // 確かめている最中なら、終わったときに開き直す
+            start(reason: "パネル表示")
+            return
         }
-        let want = panelVisible || inUse
 
-        if want {
-            start(reason: panelVisible ? "パネル表示" : "他のアプリがカメラを使用中")
-        } else {
+        // ここからは裏の動き。スマートWBのためだけにカメラを開く。
+        // 許可がないときに裏から許可ダイアログを出さない。パネルを開いたときだけ聞く。
+        let authorized = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+        let blocked = smart && !authorized
+        if blocked != lastBlocked {
+            lastBlocked = blocked
+            if blocked { log.event("カメラの許可がない。裏では動けない。プレビューを一度開くと聞かれる") }
+        }
+        guard smart, authorized else {
             stop()
             setRegions([])
-            if smart {
-                setWBStatus(authorized ? "待機中。カメラが使われると動く" : "カメラの許可が必要。プレビューを一度開く")
+            if smart { setWBStatus("カメラの許可が必要。プレビューを一度開く") }
+            return
+        }
+        guard !probing else { return }
+
+        if wanted {
+            if Date().timeIntervalSince(lastProbe) >= Self.probeInterval { probe() }
+        } else if let device = currentDevice(), CameraUse.isRunningSomewhere(uniqueID: device.uniqueID) {
+            // 自分は閉じている。それでも動いているなら、他のアプリが使っている。
+            lastProbe = Date()
+            start(reason: "他のアプリがカメラを使用中")
+        } else {
+            setWBStatus("待機中。カメラが使われると動く")
+        }
+    }
+
+    /// 他のアプリがまだカメラを使っているかを確かめる。
+    /// 自分のカメラを一度閉じて、それでも動いていれば開き直す。動いていなければ閉じたままにする。
+    private func probe() {
+        guard wanted, !probing, let device = currentDevice() else { return }
+        probing = true
+        let uniqueID = device.uniqueID
+        let session = session
+        sessionQueue.async { [weak self] in
+            session.stopRunning()
+            session.beginConfiguration()
+            session.inputs.forEach { session.removeInput($0) }
+            session.commitConfiguration()
+
+            // 閉じた直後は、まだ「動いている」と答えるかもしれない。変わるまで少し待つ。
+            let began = Date()
+            var othersUsing = true
+            repeat {
+                if !CameraUse.isRunningSomewhere(uniqueID: uniqueID) {
+                    othersUsing = false
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            } while Date().timeIntervalSince(began) < Self.probeWait
+            let waited = Date().timeIntervalSince(began)
+
+            DispatchQueue.main.async {
+                self?.probeFinished(othersUsing: othersUsing, waited: waited)
             }
+        }
+    }
+
+    private func probeFinished(othersUsing: Bool, waited: TimeInterval) {
+        probing = false
+        lastProbe = Date()
+        // 確かめている間に止められた（スマートWBを切った、カメラが変わった）
+        guard wanted else { return }
+        if panelVisible || othersUsing {
+            // 開き直した直後の映像は、明るさが落ち着いていない。少し待ってから測る。
+            lastChange = Date()
+            run()
+        } else {
+            wanted = false
+            status = .idle
+            setRegions([])
+            setWBStatus("待機中。カメラが使われると動く")
+            log.event(String(format: "他のアプリの使用なし（%.2f秒で確認）。カメラを閉じたままにする", waited))
         }
     }
 
@@ -153,6 +232,8 @@ final class CameraFeed: NSObject, ObservableObject {
         guard !wanted else { return }
         wanted = true
         log.event("カメラを開く（\(reason)）")
+        // 確かめている最中は、ここで開かない。終わったときに probeFinished が決める。
+        guard !probing else { return }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             run()
