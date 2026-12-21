@@ -139,6 +139,13 @@ final class CameraModel: ObservableObject {
     private var aeAutoValue = 8
     private var timer: Timer?
     private var wakeObserver: NSObjectProtocol?
+    private let log = AutoWBLog.shared
+    /// カメラの既定値。効き目が消えたカメラは、この値で動いているとみなす。
+    private var defaults: [String: Int] = [:]
+    /// 前回見たとき、カメラの映像がどこかで動いていたか
+    private var wasRunning = false
+    /// 最後に設定を適用し直した時刻。直後の映像は色が落ち着いていない。
+    private(set) var lastReassert = Date.distantPast
 
     init() {
         loadStore()
@@ -322,8 +329,16 @@ final class CameraModel: ObservableObject {
             disconnect()
             return
         }
+        // 映像が動き出した。止まっている間に設定の効き目が消えているかもしれない。
+        let running = selected.map { CameraUse.isRunningSomewhere(uniqueID: $0.uniqueID) } ?? false
+        let started = running && !wasRunning
+        if running != wasRunning { log.event(running ? "映像が動き出した" : "映像が止まった") }
+        wasRunning = running
+        // 適用し直したときは、そこで読み直している。手元の current はもう古い。
+        if started, reassert(reason: "映像が動き出した") { return }
+
         if hasDrift(current) {
-            NSLog("WebcamTools: カメラの設定がずれた。書き戻す")
+            note("カメラの設定がずれた。書き戻す")
             apply()
             let after = readAll() ?? current
             markStuck(after)
@@ -365,19 +380,23 @@ final class CameraModel: ObservableObject {
         warmthBias = saved?.warmthBias ?? 0
 
         ranges = r
+        defaults = [:]
+        for name in Ctl.managed where Ctl.ranged.contains(name) {
+            if let d = cam.get(name, CUVC_REQ_DEF) { defaults[name] = d }
+        }
         stuck.removeAll()
         if desired.isEmpty {
             // このカメラは初めて。今の状態をそのまま採用する。何も変えない。
             desired = current
             values = current
             saveState()
-            NSLog("WebcamTools: \(info.name) に接続。今のカメラ設定を採用")
+            note("\(info.name) に接続。今のカメラ設定を採用")
         } else {
             apply()
             let after = readAll() ?? current
             markStuck(after)
             values = after
-            NSLog("WebcamTools: \(info.name) に接続。保存した設定を適用")
+            note("\(info.name) に接続。保存した設定を適用")
         }
         smartWB = desired[Ctl.smartWB] == 1
         connected = true
@@ -385,8 +404,9 @@ final class CameraModel: ObservableObject {
 
     private func disconnect() {
         guard camera != nil || connected else { return }
-        NSLog("WebcamTools: 切断")
+        note("切断")
         camera = nil
+        wasRunning = false
         connected = false
         smartWB = false
         values = [:]
@@ -425,7 +445,7 @@ final class CameraModel: ObservableObject {
     private func markStuck(_ current: [String: Int]) {
         for name in Ctl.managed where isActive(name) {
             if let want = desired[name], let have = current[name], want != have {
-                NSLog("WebcamTools: \(name) が反映されない (指定 \(want), 実際 \(have))")
+                note("\(name) が反映されない (指定 \(want), 実際 \(have))")
                 stuck.insert(name)
             }
         }
@@ -442,6 +462,79 @@ final class CameraModel: ObservableObject {
                 camera.set(name, want)
             }
         }
+    }
+
+    /// カメラに設定を適用し直す。読み戻した値が合っていても書く。
+    ///
+    /// 実機で起きたこと: カメラから読んだ値は指定どおり。それなのに映像には効いていない。
+    /// 手動WBのはずがカメラ内蔵の自動WBの色で、ズームも指定の倍率になっていなかった。
+    /// 読み戻しでは気づけない。パネルで値を動かすと効いた（WBはカメラ自動に入れて戻す、
+    /// ズームはスライダーを動かす）。
+    ///
+    /// 同じ値を書くだけで足りるかは確かめられていない。効いたのは「違う値を書く」操作なので、
+    /// ここでもそうする。
+    ///   - 自動/手動の切り替え: 手動のものは、一度自動に入れてから手動に戻す
+    ///   - 数値: 隣の値を書いてから、指定の値を書く
+    ///
+    /// 書き込みは遅い（実機で、9項目に約1.8秒）。その間メインスレッドが止まる。
+    /// だから、既定値のままの項目は書かない。効き目が消えたカメラは既定値で動いている
+    /// （WBは自動、ズームは等倍だった）とみなせば、そこは書かなくても合っている。
+    ///
+    /// 適用し直したら true。間隔が短すぎて見送ったら false。
+    @discardableResult
+    func reassert(reason: String, minInterval: TimeInterval = 5) -> Bool {
+        guard let camera, Date().timeIntervalSince(lastReassert) >= minInterval else { return false }
+        let began = Date()
+        lastReassert = began
+        stuck.removeAll()
+
+        // 手動にしてあるものを、自動に入れる。自動にしてあるものは触らない
+        // （効き目が消えたカメラは自動で動いているので、そのままで合っている）。
+        let switches = [(Ctl.wbAuto, 1, 0), (Ctl.aeMode, aeAutoValue, 1), (Ctl.focusAuto, 1, 0)]
+        let manual = switches.filter { camera.supports($0.0) && desired[$0.0] == $0.2 }
+        for (name, auto, _) in manual { camera.set(name, auto) }
+        if !manual.isEmpty { usleep(50_000) }
+        for (name, _, off) in manual { camera.set(name, off) }
+
+        var written: [String] = manual.map(\.0)
+        for name in Ctl.managed where Ctl.ranged.contains(name) && camera.supports(name) && isActive(name) {
+            guard var want = desired[name] else { continue }
+            if let r = ranges[name] { want = min(max(want, r.lowerBound), r.upperBound) }
+            if Ctl.dependent.contains(name) {
+                // 自動から戻した直後の手動値。そのまま書けば新しい値として扱われる。
+                camera.set(name, want)
+            } else {
+                if want == defaults[name] { continue }
+                if let near = neighbor(of: want, name: name, camera: camera) { camera.set(name, near) }
+                camera.set(name, want)
+            }
+            written.append(name)
+        }
+        if let after = readAll() {
+            markStuck(after)
+            values = after
+        }
+        // 書き込みには時間がかかる。映像が落ち着くのを待つ起点は、書き終わった今。
+        lastReassert = Date()
+        note(String(
+            format: "設定を適用し直した（%@）: %@（%.1f秒）",
+            reason, written.joined(separator: ", "), lastReassert.timeIntervalSince(began)))
+        return true
+    }
+
+    /// 指定の値のすぐ隣で、範囲に収まる値。なければ nil。
+    private func neighbor(of value: Int, name: String, camera: UVCCamera) -> Int? {
+        guard let range = ranges[name] else { return nil }
+        let step = max(camera.get(name, CUVC_REQ_RES) ?? 1, 1)
+        if value + step <= range.upperBound { return value + step }
+        if value - step >= range.lowerBound { return value - step }
+        return nil
+    }
+
+    /// システムのログと、アプリのログファイルの両方に残す
+    private func note(_ text: String) {
+        NSLog("WebcamTools: \(text)")
+        log.event(text)
     }
 
     /// desired を保存して、カメラに書いて、画面に反映する

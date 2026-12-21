@@ -52,12 +52,18 @@ final class CameraFeed: NSObject, ObservableObject {
     private static let settleTime: TimeInterval = 0.7
     /// 基準を何回続けて見失ったら「基準なし」とするか
     private static let missLimit = 4
+    /// 色温度が上限・下限に張りついたまま何回測ったら、カメラに設定を適用し直すか。
+    /// 張りつきは、本当に範囲が足りないときにも、カメラが設定を効かせていないときにも起きる。
+    /// 映像からは区別できないので、適用し直して確かめる。
+    private static let limitKick = 10
+    /// その適用し直しの最短間隔。本当に範囲が足りないときに、何度も繰り返さないため。
+    private static let limitKickInterval: TimeInterval = 300
 
     private let model: CameraModel
     private let sessionQueue = DispatchQueue(label: "local.webcamtools.session")
     private let videoQueue = DispatchQueue(label: "local.webcamtools.video")
     private let output = AVCaptureVideoDataOutput()
-    private let log = AutoWBLog()
+    private let log = AutoWBLog.shared
 
     // メインスレッドで使うもの
     private var panelVisible = false
@@ -65,6 +71,8 @@ final class CameraFeed: NSObject, ObservableObject {
     private var device: AVCaptureDevice?
     private var controller = WBController()
     private var misses = 0
+    /// 色温度が上限・下限に張りついたまま、続けて測った回数
+    private var atLimit = 0
     private var lastChange = Date.distantPast
     /// 他のアプリが使っているかを確かめている最中。この間、自分のカメラは閉じている。
     private var probing = false
@@ -115,6 +123,7 @@ final class CameraFeed: NSObject, ObservableObject {
         device = nil
         controller.reset()
         misses = 0
+        atLimit = 0
         setRegions([])
         evaluate()
     }
@@ -136,6 +145,7 @@ final class CameraFeed: NSObject, ObservableObject {
         if !smart {
             controller.reset()
             misses = 0
+            atLimit = 0
             setWBStatus("")
             setRegions([])
         }
@@ -236,13 +246,13 @@ final class CameraFeed: NSObject, ObservableObject {
         guard !probing else { return }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            run()
+            run(reassert: true)
         case .notDetermined:
             status = .starting
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 DispatchQueue.main.async {
                     guard let self, self.wanted else { return }
-                    if granted { self.run() } else { self.status = .denied }
+                    if granted { self.run(reassert: true) } else { self.status = .denied }
                 }
             }
         default:
@@ -264,7 +274,9 @@ final class CameraFeed: NSObject, ObservableObject {
         }
     }
 
-    private func run() {
+    /// reassert: 開けたら、カメラに設定を適用し直す。止まっていた映像を自分が動かすときに使う。
+    /// 確かめのために一瞬閉じて開き直すとき（probe）は、映像は止まっていないので要らない。
+    private func run(reassert: Bool = false) {
         guard let device = currentDevice() else {
             status = .notFound
             return
@@ -297,6 +309,7 @@ final class CameraFeed: NSObject, ObservableObject {
                 guard let self, self.wanted else { return }
                 self.status = failure.map { .failed($0) } ?? .running
                 if let failure { self.log.event("カメラを開けなかった: \(failure)") }
+                if failure == nil, reassert { self.model.reassert(reason: "カメラを開いた") }
                 // プレビューは左右反転しない。測定に使う映像と同じ向きにして、領域の表示位置を合わせる。
                 if let connection = self.previewLayer.connection, connection.isVideoMirroringSupported {
                     connection.automaticallyAdjustsVideoMirroring = false
@@ -321,8 +334,9 @@ final class CameraFeed: NSObject, ObservableObject {
         setRegions(analysis.regions)
         if frameSize != analysis.frameSize { frameSize = analysis.frameSize }
         let sample = analysis.sample
-        // 変えた直後のフレームは、まだ古い設定の色かもしれない
-        guard Date().timeIntervalSince(lastChange) > Self.settleTime else { return }
+        // 変えた直後のフレームは、まだ古い設定の色かもしれない。
+        // 色温度を変えた直後も、設定を適用し直した直後も同じ。
+        guard Date().timeIntervalSince(max(lastChange, model.lastReassert)) > Self.settleTime else { return }
 
         guard let sample else {
             misses += 1
@@ -340,6 +354,14 @@ final class CameraFeed: NSObject, ObservableObject {
         if let next = out.kelvin {
             model.setSmartTemperature(next)
             lastChange = Date()
+        }
+
+        atLimit = out.limit == nil ? 0 : atLimit + 1
+        if atLimit >= Self.limitKick {
+            atLimit = 0
+            if model.reassert(reason: "色温度が端に張りついたまま", minInterval: Self.limitKickInterval) {
+                controller.reset()
+            }
         }
 
         let source = sample.source == .face ? "顔" : "手"
@@ -385,9 +407,12 @@ extension CameraFeed: AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 }
 
-/// スマートWBの動きを記録する。調整の様子をあとで確認するため。
+/// スマートWBの動きと、カメラへの設定の書き込みを記録する。あとで様子を確認するため。
 /// ~/Library/Logs/WebcamTools/autowb.log に書く。映像は記録しない。数値だけ。
-private final class AutoWBLog {
+final class AutoWBLog {
+    /// アプリ全体で1つ。メインスレッドから使う。
+    static let shared = AutoWBLog()
+
     private static let maxBytes = 2_000_000
     private static let sampleInterval: TimeInterval = 2
 
@@ -399,7 +424,7 @@ private final class AutoWBLog {
         return f
     }()
 
-    init() {
+    private init() {
         let dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Logs/WebcamTools", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
