@@ -140,14 +140,23 @@ struct ControlPanel: View {
             SectionTitle("ホワイトバランス")
             Picker("", selection: Binding(get: { model.wbMode }, set: { model.setWBMode($0) })) {
                 Text("スマート").tag(WBMode.smart)
-                Text("カメラ任せ").tag(WBMode.camera)
                 Text("手動").tag(WBMode.manual)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
 
-            // スマートのときは、アプリが動かしている今の値が見える
-            SliderRow(name: Ctl.wbTemp, label: "色温度", quantum: 50, disabled: model.wbMode != .manual) { "\($0)K" }
+            if model.wbMode == .camera {
+                // カメラ内蔵の自動WBは、パネルからは選べない。それでもこの状態にはなりうる
+                // （初めてつないだカメラ、昔のプリセット）。そのときはどちらのタブも選ばれていない。
+                // この間、カメラは自分で決めた色温度を教えてくれない。読める値は最後に書いた値で、
+                // 今の映像には使われていない。見せると誤解するので、スライダーは出さない。
+                Text("今はカメラ内蔵の自動。スマートか手動を選ぶと切り替わる")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                // スマートのときは、アプリが動かしている今の値が見える
+                SliderRow(name: Ctl.wbTemp, label: "色温度", quantum: 50, disabled: model.wbMode != .manual) { "\($0)K" }
+            }
 
             if model.wbMode == .smart {
                 Text(feed.wbStatus.isEmpty ? "肌の色を基準に自動調整" : feed.wbStatus)

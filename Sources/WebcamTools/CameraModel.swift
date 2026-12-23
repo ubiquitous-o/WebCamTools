@@ -44,7 +44,8 @@ enum Ctl {
 enum WBMode: Hashable {
     /// 自作オートWB。映像の肌の色を見て、アプリが色温度を動かす。
     case smart
-    /// カメラ内蔵の自動WBに任せる
+    /// カメラ内蔵の自動WBに任せる。パネルからは選べない（内蔵の自動WBが苦手な場面のための
+    /// アプリなので、選択肢から外した）。初めてつないだカメラや昔のプリセットで、この状態にはなりうる。
     case camera
     /// 色温度を手で決める
     case manual
@@ -246,14 +247,16 @@ final class CameraModel: ObservableObject {
         guard let camera else { return }
         for name in Ctl.managed where camera.supports(name) {
             switch name {
-            case Ctl.wbAuto, Ctl.focusAuto: desired[name] = 1
+            case Ctl.wbAuto: desired[name] = 0 // 下でスマートWBにする
+            case Ctl.focusAuto: desired[name] = 1
             case Ctl.aeMode: desired[name] = aeAutoValue
             case Ctl.powerLine: continue // 地域の電源周波数に合わせた設定。既定値に戻さない
             default:
                 if let d = camera.get(name, CUVC_REQ_DEF) { desired[name] = d }
             }
         }
-        desired[Ctl.smartWB] = 0
+        // WBの既定はスマート。カメラ内蔵の自動WBはパネルから選べないので、そこには戻さない。
+        desired[Ctl.smartWB] = 1
         commitDesired()
     }
 
