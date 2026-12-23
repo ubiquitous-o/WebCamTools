@@ -549,9 +549,7 @@ private struct PreviewLayerView: NSViewRepresentable {
     let onVisibilityChange: (Bool) -> Void
 
     func makeNSView(context: Context) -> PreviewNSView {
-        let view = PreviewNSView()
-        view.layer = layer
-        view.wantsLayer = true
+        let view = PreviewNSView(previewLayer: layer)
         view.onVisibilityChange = onVisibilityChange
         return view
     }
@@ -565,9 +563,56 @@ private struct PreviewLayerView: NSViewRepresentable {
     }
 }
 
+/// プレビューの層を、自分の層の「子」として載せるビュー。
+///
+/// 以前は、プレビューの層をビューの層そのものにしていた。その作りで、映像が枠の半分の
+/// 大きさで真ん中に描かれることがあった（原因は特定できていない）。プレビューの層は
+/// アプリに1つだけで、ビューは作り直されることがある。層の大きさと解像度をAppKit任せに
+/// せず、ここで毎回自分で合わせる。
 private final class PreviewNSView: NSView {
     var onVisibilityChange: ((Bool) -> Void)?
+    private let previewLayer: AVCaptureVideoPreviewLayer
     private var observer: NSObjectProtocol?
+
+    init(previewLayer: AVCaptureVideoPreviewLayer) {
+        self.previewLayer = previewLayer
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) は使わない")
+    }
+
+    override func layout() {
+        super.layout()
+        fitPreviewLayer()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        fitPreviewLayer()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        fitPreviewLayer()
+    }
+
+    /// プレビューの層を自分の層に載せて、大きさと解像度を今のビューに合わせる
+    private func fitPreviewLayer() {
+        guard let layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // 別のビューに載っていたら、こちらに移る（addSublayer は前の親から外す）
+        if previewLayer.superlayer !== layer { layer.addSublayer(previewLayer) }
+        previewLayer.setAffineTransform(.identity)
+        previewLayer.contentsScale = window?.backingScaleFactor ?? layer.contentsScale
+        previewLayer.frame = bounds
+        CATransaction.commit()
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -576,10 +621,13 @@ private final class PreviewNSView: NSView {
             onVisibilityChange?(false)
             return
         }
+        fitPreviewLayer()
         // メニューバーのパネルは閉じても破棄されず隠れるだけ。見えているかどうかで判断する。
         observer = NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
         ) { [weak self] _ in
+            // 開くたびに合わせ直す。ずれていても、次に開けば直る。
+            self?.fitPreviewLayer()
             self?.report()
         }
         report()
@@ -587,6 +635,7 @@ private final class PreviewNSView: NSView {
 
     func tearDown() {
         removeObserver()
+        if previewLayer.superlayer === layer { previewLayer.removeFromSuperlayer() }
         onVisibilityChange?(false)
         onVisibilityChange = nil
     }
